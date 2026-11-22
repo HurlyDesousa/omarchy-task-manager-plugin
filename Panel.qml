@@ -24,6 +24,12 @@ Panel {
     // With the PID, the start time names one process instance; the helper
     // refuses to signal a PID that has since been reused.
     property real selectedStart: -1
+    property string selectedName: ""
+    property int selectedUid: -1
+    property bool confirmKill: false
+    property string killMessage: ""
+    readonly property bool canKill: selectedPid > 0 && snapshot.user_uid !== undefined
+        && selectedUid === snapshot.user_uid
     property var snapshot: ({})
     property var prefs: ({})
     property var processModel: []
@@ -37,8 +43,8 @@ Panel {
             s = s.slice(0, s.length - 1)
         return s
     }
-    readonly property string homeBin: Quickshell.env("HOME") + "/.local/bin/omarchy-task-manager"
-    property string taskManagerBin: homeBin
+    // Only the helper shipped with this panel: its kill takes PID + start time.
+    readonly property string taskManagerBin: pluginDir + "/omarchy-task-manager"
     readonly property string emDash: "\u2014"
     readonly property int refreshMs: {
         var ms = Number(prefs.refresh_ms)
@@ -61,6 +67,8 @@ Panel {
         else if (!root.expanded && root.prefs.remember_expand === true)
             savePref("last_compact", true)
         root.showSettings = false
+        root.clearSelection()
+        root.killMessage = ""
         root.controller.hide()
     }
 
@@ -70,7 +78,38 @@ Panel {
     }
 
     function refresh() {
-        statsProc.running = true
+        if (!statsProc.running) statsProc.running = true
+    }
+
+    function selectProcess(row) {
+        root.selectedPid = row.pid
+        root.selectedStart = row.starttime
+        root.selectedName = String(row.name || "")
+        root.selectedUid = row.uid === undefined ? -1 : row.uid
+        root.confirmKill = false
+        root.killMessage = ""
+    }
+
+    function clearSelection() {
+        root.selectedPid = -1
+        root.selectedStart = -1
+        root.selectedName = ""
+        root.selectedUid = -1
+        root.confirmKill = false
+    }
+
+    // Two clicks: the first arms, the second ends the process.
+    function endSelected() {
+        if (!root.canKill) return
+        if (!root.confirmKill) {
+            root.confirmKill = true
+            confirmTimer.restart()
+            return
+        }
+        confirmTimer.stop()
+        killProc.command = [root.taskManagerBin, "kill", String(root.selectedPid), String(root.selectedStart)]
+        killProc.running = true
+        root.clearSelection()
     }
 
     function loadPrefs() {
@@ -94,17 +133,23 @@ Panel {
     function rebuildProcessModel() {
         var rows = snapshot.processes || []
         var needle = filterText.trim().toLowerCase()
-        if (!needle) {
-            processModel = rows
-            return
+        var out = rows
+        if (needle) {
+            out = []
+            for (var i = 0; i < rows.length; i++) {
+                var row = rows[i]
+                var name = String(row.name || "").toLowerCase()
+                var pid = String(row.pid || "")
+                if (name.indexOf(needle) >= 0 || pid.indexOf(needle) >= 0)
+                    out.push(row)
+            }
         }
-        var out = []
-        for (var i = 0; i < rows.length; i++) {
-            var row = rows[i]
-            var name = String(row.name || "").toLowerCase()
-            var pid = String(row.pid || "")
-            if (name.indexOf(needle) >= 0 || pid.indexOf(needle) >= 0)
-                out.push(row)
+        // A selection that is gone or filtered out must not stay armed.
+        if (root.selectedPid > 0) {
+            var found = false
+            for (var j = 0; j < out.length && !found; j++)
+                found = out[j].pid === root.selectedPid && out[j].starttime === root.selectedStart
+            if (!found) root.clearSelection()
         }
         processModel = out
     }
@@ -122,12 +167,6 @@ Panel {
         var n = Number(value)
         if (!isFinite(n)) return 0
         return Math.max(0, Math.min(1, n / 100))
-    }
-
-    FileView {
-        path: root.pluginDir + "/omarchy-task-manager"
-        printErrors: false
-        onLoaded: root.taskManagerBin = path
     }
 
     Process {
@@ -165,7 +204,21 @@ Panel {
 
     Process {
         id: killProc
-        onRunningChanged: if (!running) refreshTimer.restart()
+        stderr: StdioCollector {
+            id: killErr
+            waitForEnd: true
+        }
+        onExited: function(exitCode) {
+            root.killMessage = exitCode === 0 ? ""
+                : (String(killErr.text || "").trim() || ("Could not end the process (exit " + exitCode + ")"))
+            if (root.opened) root.refresh()
+        }
+    }
+
+    Timer {
+        id: confirmTimer
+        interval: 4000
+        onTriggered: root.confirmKill = false
     }
 
     Timer {
@@ -384,6 +437,7 @@ Panel {
                                     spacing: Style.space(4)
                                     Label {
                                         text: String(modelData.id)
+                                        textFormat: Text.PlainText
                                         width: Style.space(18)
                                         horizontalAlignment: Text.AlignRight
                                         color: Qt.darker(root.bar.foreground, 1.4)
@@ -425,6 +479,7 @@ Panel {
                                 }
                                 Label {
                                     text: root.snapshot.uptime || root.emDash
+                                    textFormat: Text.PlainText
                                     color: root.bar.foreground
                                     font.family: root.bar.fontFamily
                                     font.pixelSize: Style.font.bodySmall
@@ -519,7 +574,8 @@ Panel {
                                         required property int index
                                         width: procList.width
                                         height: Style.space(26)
-                                        color: procList.currentIndex === index
+                                        // By identity: rows re-sort and the model is replaced every refresh.
+                                        color: modelData.pid === root.selectedPid && modelData.starttime === root.selectedStart
                                             ? Style.hoverFillFor(root.bar.foreground, Color.accent) : "transparent"
                                         Row {
                                             anchors.fill: parent
@@ -528,6 +584,7 @@ Panel {
                                             Label {
                                                 width: parent.width * 0.42
                                                 text: modelData.name
+                                                textFormat: Text.PlainText
                                                 elide: Text.ElideRight
                                                 color: root.bar.foreground
                                                 font.family: root.bar.fontFamily
@@ -536,6 +593,7 @@ Panel {
                                             Label {
                                                 width: parent.width * 0.14
                                                 text: String(modelData.pid)
+                                                textFormat: Text.PlainText
                                                 color: root.bar.foreground
                                                 font.family: root.bar.fontFamily
                                                 font.pixelSize: Style.font.bodySmall
@@ -543,6 +601,7 @@ Panel {
                                             Label {
                                                 width: parent.width * 0.18
                                                 text: modelData.cpu_txt
+                                                textFormat: Text.PlainText
                                                 color: root.bar.foreground
                                                 font.family: root.bar.fontFamily
                                                 font.pixelSize: Style.font.bodySmall
@@ -550,6 +609,7 @@ Panel {
                                             Label {
                                                 width: parent.width * 0.22
                                                 text: modelData.rss_txt
+                                                textFormat: Text.PlainText
                                                 color: root.bar.foreground
                                                 font.family: root.bar.fontFamily
                                                 font.pixelSize: Style.font.bodySmall
@@ -557,16 +617,8 @@ Panel {
                                         }
                                         MouseArea {
                                             anchors.fill: parent
-                                            onClicked: {
-                                                procList.currentIndex = index
-                                                root.selectedPid = modelData.pid
-                                                root.selectedStart = modelData.starttime
-                                            }
-                                            onDoubleClicked: {
-                                                procList.currentIndex = index
-                                                root.selectedPid = modelData.pid
-                                                root.selectedStart = modelData.starttime
-                                            }
+                                            onClicked: root.selectProcess(modelData)
+                                            onDoubleClicked: root.selectProcess(modelData)
                                         }
                                     }
                                 }
@@ -580,28 +632,35 @@ Panel {
                                         width: Style.space(100)
                                         height: parent.height
                                         radius: Style.cornerRadius
-                                        opacity: root.selectedPid > 0 ? 1.0 : 0.45
+                                        opacity: root.canKill ? 1.0 : 0.45
                                         color: Style.hoverFillFor(root.bar.foreground, Color.urgent)
                                         Label {
                                             anchors.centerIn: parent
-                                            text: "End process"
+                                            text: root.confirmKill ? "Confirm end" : "End process"
                                             color: root.bar.foreground
                                             font.family: root.bar.fontFamily
                                             font.pixelSize: Style.font.bodySmall
                                         }
                                         MouseArea {
                                             anchors.fill: parent
-                                            enabled: root.selectedPid > 0
+                                            enabled: root.canKill
                                             cursorShape: Qt.PointingHandCursor
-                                            onClicked: {
-                                                killProc.command = [root.taskManagerBin, "kill",
-                                                    String(root.selectedPid), String(root.selectedStart)]
-                                                killProc.running = true
-                                                root.selectedPid = -1
-                                                root.selectedStart = -1
-                                                procList.currentIndex = -1
-                                            }
+                                            onClicked: root.endSelected()
                                         }
+                                    }
+                                    Label {
+                                        width: parent.width - Style.space(108)
+                                        height: parent.height
+                                        verticalAlignment: Text.AlignVCenter
+                                        horizontalAlignment: Text.AlignRight
+                                        elide: Text.ElideMiddle
+                                        textFormat: Text.PlainText
+                                        text: root.killMessage !== "" ? root.killMessage
+                                            : root.confirmKill ? "End " + root.selectedName + " (" + root.selectedPid + ")?"
+                                            : (root.selectedPid > 0 && !root.canKill ? "Owned by another user" : "")
+                                        color: root.killMessage !== "" ? Color.urgent : root.bar.foreground
+                                        font.family: root.bar.fontFamily
+                                        font.pixelSize: Style.font.caption
                                     }
                                 }
                             }
@@ -639,6 +698,7 @@ Panel {
         spacing: Style.space(8)
         Label {
             text: label
+            textFormat: Text.PlainText
             Layout.preferredWidth: Style.space(36)
             color: Qt.darker(bar.foreground, 1.4)
             font.family: bar.fontFamily
@@ -646,6 +706,7 @@ Panel {
         }
         Label {
             text: valueText
+            textFormat: Text.PlainText
             Layout.preferredWidth: Style.space(44)
             Layout.maximumWidth: Style.space(44)
             horizontalAlignment: Text.AlignRight
@@ -660,6 +721,7 @@ Panel {
         }
         Label {
             text: detailText
+            textFormat: Text.PlainText
             Layout.preferredWidth: Style.space(72)
             horizontalAlignment: Text.AlignRight
             color: bar.foreground
@@ -678,6 +740,7 @@ Panel {
         spacing: Style.space(6)
         Label {
             text: label
+            textFormat: Text.PlainText
             Layout.preferredWidth: Style.space(36)
             Layout.maximumWidth: Style.space(36)
             color: Qt.darker(bar.foreground, 1.4)
@@ -686,6 +749,7 @@ Panel {
         }
         Label {
             text: valueText
+            textFormat: Text.PlainText
             Layout.preferredWidth: Style.space(44)
             Layout.maximumWidth: Style.space(44)
             Layout.leftMargin: Style.space(2)
@@ -702,6 +766,7 @@ Panel {
         }
         Label {
             text: detailText
+            textFormat: Text.PlainText
             Layout.preferredWidth: Style.space(104)
             Layout.minimumWidth: Style.space(104)
             Layout.maximumWidth: Style.space(104)
@@ -720,6 +785,7 @@ Panel {
         spacing: Style.space(4)
         Label {
             text: side
+            textFormat: Text.PlainText
             color: Qt.darker(bar.foreground, 1.4)
             font.family: bar.fontFamily
             font.pixelSize: Style.font.bodySmall
@@ -731,6 +797,7 @@ Panel {
         }
         Label {
             text: fan ? fan.text : "\u2014"
+            textFormat: Text.PlainText
             color: bar.foreground
             font.family: bar.fontFamily
             font.pixelSize: Style.font.caption

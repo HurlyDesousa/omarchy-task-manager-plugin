@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -12,9 +13,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-APP_VERSION = "0.5.5-46"
+APP_VERSION = "0.5.5-47"
 EM_DASH = "\u2014"
 
 PREFERRED_THERMAL = (
@@ -32,7 +34,12 @@ FAN_RPM_MAX = 8000
 
 STATE_DIR = Path.home() / ".local" / "state" / "omarchy" / "task-manager"
 PREFS_FILE = STATE_DIR / "prefs.json"
-STATS_STATE_FILE = STATE_DIR / "stats-state.json"
+# Per-tick deltas are rewritten twice a second: keep them on tmpfs, not disk.
+_RUNTIME_DIR = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+STATS_STATE_FILE = (_RUNTIME_DIR if _RUNTIME_DIR.is_dir() else STATE_DIR) / "omarchy-task-manager-stats.json"
+REFRESH_MS_RANGE = (500, 10000)
+PF_KTHREAD = 0x00200000
+NAME_MAX = 64
 DEFAULT_PREFS: dict = {
     "start_compact": False,
     "remember_expand": True,
@@ -62,26 +69,35 @@ def load_prefs() -> dict:
     return prefs
 
 
-def save_prefs(prefs: dict) -> None:
+def _atomic_write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix="." + path.name + ".")
     try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        PREFS_FILE.write_text(json.dumps(prefs, indent=2) + "\n", encoding="utf-8")
-    except Exception:
-        pass
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def save_prefs(prefs: dict) -> None:
+    _atomic_write(PREFS_FILE, json.dumps(prefs, indent=2) + "\n")
 
 
 def load_stats_state() -> dict:
     try:
-        return json.loads(STATS_STATE_FILE.read_text(encoding="utf-8"))
+        data = json.loads(STATS_STATE_FILE.read_text(encoding="utf-8"))
     except Exception:
         return {}
+    return data if isinstance(data, dict) else {}
 
 
 def save_stats_state(state: dict) -> None:
     try:
-        STATE_DIR.mkdir(parents=True, exist_ok=True)
-        STATS_STATE_FILE.write_text(json.dumps(state) + "\n", encoding="utf-8")
-    except Exception:
+        _atomic_write(STATS_STATE_FILE, json.dumps(state) + "\n")
+    except OSError:
         pass
 
 
@@ -351,10 +367,14 @@ def _process_name(pid: int, comm: str) -> str:
     argv = [part.decode("utf-8", "replace") for part in raw.split(b"\x00") if part]
     if not argv:
         return comm
-    base = os.path.basename(argv[0])
+    first = argv[0]
+    # Chromium and Electron rewrite their whole command line into argv[0].
+    if len(argv) == 1 and " " in first:
+        first = first.split(" ", 1)[0]
+    base = os.path.basename(first)
     if base.startswith("python") and len(argv) > 1 and not argv[1].startswith("-"):
-        return os.path.basename(argv[1])
-    return base or comm
+        base = os.path.basename(argv[1])
+    return (base or comm)[:NAME_MAX]
 
 
 def _rss_bytes(pid: int, rest: list[str]) -> int:
@@ -380,8 +400,8 @@ def _rss_bytes(pid: int, rest: list[str]) -> int:
     return 0
 
 
-def iter_processes() -> list[tuple[int, str, int, int, int]]:
-    results: list[tuple[int, str, int, int, int]] = []
+def iter_processes() -> list[tuple[int, str, int, int, int, int]]:
+    results: list[tuple[int, str, int, int, int, int]] = []
     try:
         names = os.listdir("/proc")
     except OSError:
@@ -402,13 +422,17 @@ def iter_processes() -> list[tuple[int, str, int, int, int]]:
         if len(rest) < 22:
             continue
         try:
+            # Kernel threads cannot be signalled and are over half of /proc.
+            if int(rest[6]) & PF_KTHREAD:
+                continue
             jiffies = int(rest[11]) + int(rest[12])
             starttime = int(rest[19])
-        except ValueError:
+            uid = os.stat(f"/proc/{pid}").st_uid
+        except (ValueError, OSError):
             continue
         pname = _process_name(pid, comm)
         rss = _rss_bytes(pid, rest)
-        results.append((pid, pname, jiffies, rss, starttime))
+        results.append((pid, pname, jiffies, rss, starttime, uid))
     return results
 
 
@@ -439,6 +463,9 @@ def kill_process(pid: int, starttime: int) -> tuple[bool, str]:
     opening it proves the pinned process is the selected one, and both
     signals go through the pidfd, so a reused PID never receives them.
     """
+    # The parent is the shell running the panel.
+    if pid <= 1 or pid in (os.getpid(), os.getppid()):
+        return False, "Refusing to end this process"
     try:
         pidfd = os.pidfd_open(pid)
     except ProcessLookupError:
@@ -473,7 +500,11 @@ def build_snapshot(*, include_processes: bool = True) -> dict:
     state = load_stats_state()
     overall, cores = read_proc_stat()
     prev_overall = state.get("prev_overall")
-    prev_overall_t = tuple(prev_overall) if isinstance(prev_overall, list) and len(prev_overall) == 2 else None
+    prev_overall_t = (
+        tuple(prev_overall)
+        if isinstance(prev_overall, list) and len(prev_overall) == 2 and all(isinstance(v, int) for v in prev_overall)
+        else None
+    )
     prev_cores_raw = state.get("prev_cores", {})
     prev_cores: dict[int, tuple[int, int]] = {}
     if isinstance(prev_cores_raw, dict):
@@ -498,7 +529,9 @@ def build_snapshot(*, include_processes: bool = True) -> dict:
     uptime = read_uptime()
     fan_left, fan_right = read_fan_speeds()
 
-    prev_total = state.get("prev_total_jiffies")
+    # Compact refreshes skip the process walk, so process deltas must use the
+    # total from the last process sample, not the last refresh.
+    prev_total = state.get("prev_proc_total")
     prev_proc_raw = state.get("prev_proc", {})
     prev_proc: dict[str, int] = {}
     if isinstance(prev_proc_raw, dict):
@@ -513,7 +546,7 @@ def build_snapshot(*, include_processes: bool = True) -> dict:
             ncpu = max(1, len(cores))
             d_total = (total_jiffies - prev_total) if isinstance(prev_total, int) else 0
             next_proc: dict[str, int] = {}
-            for pid, name, jiffies, rss, starttime in iter_processes():
+            for pid, name, jiffies, rss, starttime, uid in iter_processes():
                 key = f"{pid}:{starttime}"
                 cpu = 0.0
                 prev = prev_proc.get(key)
@@ -529,15 +562,15 @@ def build_snapshot(*, include_processes: bool = True) -> dict:
                         "rss": rss,
                         "rss_txt": fmt_bytes(rss),
                         "starttime": starttime,
+                        "uid": uid,
                     }
                 )
             processes.sort(key=lambda row: (-row["cpu"], -row["rss"], row["name"].lower()))
             state["prev_proc"] = next_proc
-        state["prev_total_jiffies"] = total_jiffies
-    else:
-        state["prev_total_jiffies"] = None
-        if include_processes:
-            state["prev_proc"] = {}
+            state["prev_proc_total"] = total_jiffies
+    elif include_processes:
+        state["prev_proc"] = {}
+        state["prev_proc_total"] = None
 
     if overall is not None:
         state["prev_overall"] = [overall[0], overall[1]]
@@ -561,6 +594,7 @@ def build_snapshot(*, include_processes: bool = True) -> dict:
 
     return {
         "version": APP_VERSION,
+        "user_uid": os.getuid(),
         "cpu": {
             "pct": round(cpu_pct_val),
             "temp": None if cpu_temp is None else round(cpu_temp, 1),
@@ -596,22 +630,41 @@ def cmd_prefs_get() -> int:
 
 
 def cmd_prefs_set(key: str, value: str) -> int:
-    prefs = load_prefs()
     if key not in DEFAULT_PREFS:
         print(f"Unknown pref: {key}", file=sys.stderr)
         return 1
     default = DEFAULT_PREFS[key]
     if isinstance(default, bool):
-        prefs[key] = value.lower() in ("1", "true", "yes", "on")
+        word = value.strip().lower()
+        if word in ("1", "true", "yes", "on"):
+            parsed: object = True
+        elif word in ("0", "false", "no", "off"):
+            parsed = False
+        else:
+            print(f"Invalid boolean for {key}: {value}", file=sys.stderr)
+            return 1
     elif isinstance(default, int):
         try:
-            prefs[key] = int(value)
+            parsed = int(value)
         except ValueError:
             print(f"Invalid integer for {key}", file=sys.stderr)
             return 1
+        if key == "refresh_ms" and not REFRESH_MS_RANGE[0] <= parsed <= REFRESH_MS_RANGE[1]:
+            print(f"refresh_ms must be {REFRESH_MS_RANGE[0]}-{REFRESH_MS_RANGE[1]}", file=sys.stderr)
+            return 1
     else:
-        prefs[key] = value
-    save_prefs(prefs)
+        parsed = value
+    # Concurrent prefs-set calls must not drop each other's write.
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(STATE_DIR / "prefs.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            prefs = load_prefs()
+            prefs[key] = parsed
+            save_prefs(prefs)
+    except OSError as exc:
+        print(f"Could not save prefs: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
