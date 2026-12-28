@@ -6,6 +6,7 @@ import Quickshell
 import Quickshell.Io
 import qs.Commons
 import qs.Ui
+import "selection.js" as Selection
 
 Panel {
     id: root
@@ -93,20 +94,32 @@ Panel {
 
     function rebuildProcessModel() {
         var rows = snapshot.processes || []
-        var needle = filterText.trim().toLowerCase()
-        if (!needle) {
-            processModel = rows
-            return
-        }
-        var out = []
-        for (var i = 0; i < rows.length; i++) {
-            var row = rows[i]
-            var name = String(row.name || "").toLowerCase()
-            var pid = String(row.pid || "")
-            if (name.indexOf(needle) >= 0 || pid.indexOf(needle) >= 0)
-                out.push(row)
-        }
-        processModel = out
+        processModel = Selection.filterProcessRows(rows, filterText)
+        reconcileSelectedTarget()
+    }
+
+    function clearSelectedTarget() {
+        root.selectedPid = -1
+        root.selectedStart = -1
+        procList.currentIndex = -1
+    }
+
+    function reconcileSelectedTarget() {
+        var next = Selection.reconcileSelection(root.processModel, root.selectedPid, root.selectedStart)
+        root.selectedPid = next.selectedPid
+        root.selectedStart = next.selectedStart
+        procList.currentIndex = next.currentIndex
+    }
+
+    function confirmSelectedTargetPresent() {
+        return Selection.selectedTargetPresent(root.processModel, root.selectedPid, root.selectedStart)
+    }
+
+    function confirmSelectedTarget() {
+        if (root.confirmSelectedTargetPresent())
+            return true
+        clearSelectedTarget()
+        return false
     }
 
     onSnapshotChanged: rebuildProcessModel()
@@ -338,7 +351,7 @@ Panel {
                         }
 
                         Label {
-                            text: "Version 0.5.5-46"
+                            text: "Version 0.5.5-47"
                             color: Qt.darker(root.bar.foreground, 1.5)
                             font.family: root.bar.fontFamily
                             font.pixelSize: Style.font.bodySmall
@@ -519,7 +532,7 @@ Panel {
                                         required property int index
                                         width: procList.width
                                         height: Style.space(26)
-                                        color: procList.currentIndex === index
+                                        color: Selection.sameProcessInstance(modelData, root.selectedPid, root.selectedStart)
                                             ? Style.hoverFillFor(root.bar.foreground, Color.accent) : "transparent"
                                         Row {
                                             anchors.fill: parent
@@ -580,7 +593,7 @@ Panel {
                                         width: Style.space(100)
                                         height: parent.height
                                         radius: Style.cornerRadius
-                                        opacity: root.selectedPid > 0 ? 1.0 : 0.45
+                                        opacity: root.confirmSelectedTargetPresent() ? 1.0 : 0.45
                                         color: Style.hoverFillFor(root.bar.foreground, Color.urgent)
                                         Label {
                                             anchors.centerIn: parent
@@ -591,15 +604,15 @@ Panel {
                                         }
                                         MouseArea {
                                             anchors.fill: parent
-                                            enabled: root.selectedPid > 0
+                                            enabled: root.confirmSelectedTargetPresent()
                                             cursorShape: Qt.PointingHandCursor
                                             onClicked: {
+                                                if (!root.confirmSelectedTarget())
+                                                    return
                                                 killProc.command = [root.taskManagerBin, "kill",
                                                     String(root.selectedPid), String(root.selectedStart)]
                                                 killProc.running = true
-                                                root.selectedPid = -1
-                                                root.selectedStart = -1
-                                                procList.currentIndex = -1
+                                                root.clearSelectedTarget()
                                             }
                                         }
                                     }
